@@ -67,21 +67,31 @@ public final class RecipeBookResearchPatch implements Listener {
             return;
         }
 
+        List<NamespacedKey> toDiscover = new ArrayList<>();
+        List<NamespacedKey> toUndiscover = new ArrayList<>();
         for (SlimefunItem item : Slimefun.getRegistry().getEnabledSlimefunItems()) {
             String recipeId = Util.generateRecipeId(item.getItem());
             if (recipeId != null) {
                 NamespacedKey key = new NamespacedKey(SaneCrafting.getInstance(), recipeId);
                 if (Bukkit.getServer().getRecipe(key) != null) {
-                    e.getPlayer().discoverRecipe(key);
+                    toDiscover.add(key);
                 } else {
-                    e.getPlayer().undiscoverRecipe(key);
+                    toUndiscover.add(key);
                 }
             }
+        }
+        if (!toDiscover.isEmpty()) {
+            e.getPlayer().discoverRecipes(toDiscover);
+        }
+        if (!toUndiscover.isEmpty()) {
+            e.getPlayer().undiscoverRecipes(toUndiscover);
         }
     }
 
     @EventHandler
     public static void onResearch(@NotNull ResearchUnlockEvent e) {
+        List<NamespacedKey> toDiscover = new ArrayList<>();
+        List<NamespacedKey> toUndiscover = new ArrayList<>();
         for (SlimefunItem item : e.getResearch().getAffectedItems()) {
             if (item == null) {
                 continue;
@@ -90,11 +100,17 @@ public final class RecipeBookResearchPatch implements Listener {
             if (recipeId != null) {
                 NamespacedKey key = new NamespacedKey(SaneCrafting.getInstance(), recipeId);
                 if (Bukkit.getServer().getRecipe(key) != null) {
-                    e.getPlayer().discoverRecipe(key);
+                    toDiscover.add(key);
                 } else {
-                    e.getPlayer().undiscoverRecipe(key);
+                    toUndiscover.add(key);
                 }
             }
+        }
+        if (!toDiscover.isEmpty()) {
+            e.getPlayer().discoverRecipes(toDiscover);
+        }
+        if (!toUndiscover.isEmpty()) {
+            e.getPlayer().undiscoverRecipes(toUndiscover);
         }
     }
 

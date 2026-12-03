@@ -10,6 +10,7 @@ import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.NamespacedKey;
 import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.ShapedRecipe;
 import org.jetbrains.annotations.Nullable;
@@ -23,12 +24,26 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 
 import static org.metamechanists.sanecrafting.Util.generateRecipeId;
 
 
 @UtilityClass
 public class CraftingTablePatch {
+    /** Maximum main-thread time spent registering recipes per server tick (15 ms). */
+    static final long MAX_NANOS_PER_TICK = 15_000_000L;
+
+    @Nullable
+    private BukkitTask activeTask;
+
+    public void cancelActive() {
+        if (activeTask != null) {
+            activeTask.cancel();
+            activeTask = null;
+        }
+    }
+
     @Nullable
     private List<ItemStack[]> getRecipes() {
         EnhancedCraftingTable enhancedCraftingTable = Util.findMultiblock(EnhancedCraftingTable.class);
@@ -131,15 +146,27 @@ public class CraftingTablePatch {
     }
 
     /**
-     * Registers Enhanced Crafting Table recipes one per server tick.
+     * Registers Enhanced Crafting Table recipes in time-budgeted slices on the primary thread.
      *
      * <p>On current Paper/Purpur, every {@link org.bukkit.Server#addRecipe}
      * rebuilds the recipe display cache. Registering a large Slimefun catalog
      * in one scheduler task therefore blocks the primary thread long enough
-     * for the watchdog to fire. Keeping every registration on the primary
-     * thread preserves Bukkit's threading contract while bounding each tick.</p>
+     * for the watchdog to fire. Slicing by a per-tick time budget (at least one
+     * recipe per tick, up to {@link #MAX_NANOS_PER_TICK}) keeps the server
+     * responsive while finishing dramatically faster than one recipe per tick.</p>
      */
     public void applyBatched(Runnable completion) {
+        applyBatched(false, completion);
+    }
+
+    /**
+     * @param skipExisting when {@code true}, skips recipes whose {@link NamespacedKey} is
+     *                     already registered (used for the post-startup catch-up pass so
+     *                     existing recipes are never removed and re-added while players join).
+     */
+    public void applyBatched(boolean skipExisting, Runnable completion) {
+        cancelActive();
+
         List<ItemStack[]> recipes = getRecipes();
         if (recipes == null) {
             completion.run();
@@ -150,6 +177,7 @@ public class CraftingTablePatch {
         Map<String, Integer> seenRecipeIds = new HashMap<>();
         int oversized = 0;
         int stackedInputs = 0;
+        int skippedExisting = 0;
         for (int j = 0; j < recipes.size(); j += 2) {
             ItemStack[] input = recipes.get(j);
             ItemStack output = recipes.get(j + 1)[0];
@@ -172,6 +200,10 @@ public class CraftingTablePatch {
                 continue;
             }
             String recipeId = uniqueRecipeId(baseId, seenRecipeIds);
+            if (skipExisting && isRecipeRegistered(recipeId)) {
+                skippedExisting++;
+                continue;
+            }
             conversions.add(() -> convertRecipeSafely(recipeId, inputList, output));
         }
 
@@ -187,34 +219,71 @@ public class CraftingTablePatch {
                     continue;
                 }
                 String recipeId = uniqueRecipeId(generateRecipeId(vanillaItem), seenRecipeIds);
+                if (skipExisting && isRecipeRegistered(recipeId)) {
+                    skippedExisting++;
+                    continue;
+                }
                 conversions.add(() -> convertVanillaRecipeSafely(recipeId, vanillaItem));
             }
         }
 
-        SaneCrafting.getInstance().getLogger().info("Enhanced Crafting Table: " + recipes.size() / 2
-                + " recipes found, " + conversions.size() + " to convert, " + oversized
-                + " kept only in the Enhanced Crafting Table (output above max stack size), "
-                + stackedInputs + " kept only in the Enhanced Crafting Table (stacked ingredient amount > 1)");
-
         if (conversions.isEmpty()) {
+            if (!skipExisting) {
+                SaneCrafting.getInstance().getLogger().info("Enhanced Crafting Table: " + recipes.size() / 2
+                        + " recipes found, 0 to convert, " + oversized
+                        + " kept only in the Enhanced Crafting Table (output above max stack size), "
+                        + stackedInputs + " kept only in the Enhanced Crafting Table (stacked ingredient amount > 1)");
+            }
             completion.run();
             return;
         }
 
-        new BukkitRunnable() {
+        SaneCrafting.getInstance().getLogger().info("Enhanced Crafting Table: " + recipes.size() / 2
+                + " recipes found, " + conversions.size() + " to convert"
+                + (skippedExisting > 0 ? ", " + skippedExisting + " already registered" : "")
+                + ", " + oversized
+                + " kept only in the Enhanced Crafting Table (output above max stack size), "
+                + stackedInputs + " kept only in the Enhanced Crafting Table (stacked ingredient amount > 1)");
+
+        activeTask = new BukkitRunnable() {
             private int nextRecipe;
 
             @Override
             public void run() {
-                conversions.get(nextRecipe++).run();
-                if (nextRecipe == conversions.size()) {
+                nextRecipe = runBatchSlice(conversions, nextRecipe, MAX_NANOS_PER_TICK, System::nanoTime);
+                if (nextRecipe >= conversions.size()) {
                     cancel();
+                    activeTask = null;
                     SaneCrafting.getInstance().getLogger().info("Applied CraftingTable patch and converted "
-                            + nextRecipe + " Enhanced Crafting Table recipes to regular Crafing Table recipes");
+                            + nextRecipe + " Enhanced Crafting Table recipes to regular Crafting Table recipes");
                     completion.run();
                 }
             }
         }.runTaskTimer(SaneCrafting.getInstance(), 1L, 1L);
+    }
+
+    private boolean isRecipeRegistered(String recipeId) {
+        return Bukkit.getServer().getRecipe(new NamespacedKey(SaneCrafting.getInstance(), recipeId)) != null;
+    }
+
+    /**
+     * Executes conversions starting at {@code startIndex} until either all conversions finish
+     * or {@code budgetNanos} elapses. Always executes at least one conversion when work remains
+     * so registration is guaranteed to make progress even under heavy tick load.
+     *
+     * @return the next unprocessed index
+     */
+    static int runBatchSlice(List<Runnable> conversions, int startIndex, long budgetNanos, LongSupplier nanoClock) {
+        int size = conversions.size();
+        if (startIndex >= size) {
+            return startIndex;
+        }
+        long deadline = nanoClock.getAsLong() + Math.max(0L, budgetNanos);
+        int idx = startIndex;
+        do {
+            conversions.get(idx++).run();
+        } while (idx < size && nanoClock.getAsLong() < deadline);
+        return idx;
     }
 
     /**

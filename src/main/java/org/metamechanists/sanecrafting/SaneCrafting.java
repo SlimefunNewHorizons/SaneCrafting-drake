@@ -48,9 +48,10 @@ public final class SaneCrafting extends JavaPlugin implements SlimefunAddon {
                     RecipeBookResearchPatch.apply();
                     RecipeLorePatch.apply();
                     if (e.getType() == ServerLoadEvent.LoadType.STARTUP) {
-                        // Esperar el primer lote evita que dos pasadas registren recetas en paralelo.
+                        // Catch-up pass for addons that register recipes after ServerLoadEvent;
+                        // skipExisting=true avoids removing and re-adding already-registered recipes.
                         Bukkit.getScheduler().runTaskLater(SaneCrafting.this, () -> {
-                            CraftingTablePatch.applyBatched(() -> {
+                            CraftingTablePatch.applyBatched(true, () -> {
                                 RecipeBookResearchPatch.apply();
                                 RecipeLorePatch.apply();
                             });
@@ -71,7 +72,7 @@ public final class SaneCrafting extends JavaPlugin implements SlimefunAddon {
 
     @Override
     public void onDisable() {
-
+        CraftingTablePatch.cancelActive();
     }
 
     @NonNull

@@ -83,4 +83,55 @@ class CraftingTablePatchTest {
         assertFalse(UsableInWorkbenchPatch.isSaneCraftingKey(new NamespacedKey("slimefun", "something")));
         assertFalse(UsableInWorkbenchPatch.isSaneCraftingKey(null));
     }
+
+    @Test
+    void runBatchSliceStopsWhenBudgetExpiresAndResumesCleanly() {
+        long[] clock = {0L};
+        List<Integer> executed = new ArrayList<>();
+        List<Runnable> tasks = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            final int id = i;
+            tasks.add(() -> {
+                executed.add(id);
+                clock[0] += 5_000_000L; // 5ms per recipe
+            });
+        }
+
+        int next = CraftingTablePatch.runBatchSlice(tasks, 0, 15_000_000L, () -> clock[0]);
+        assertEquals(3, next);
+        assertEquals(List.of(0, 1, 2), executed);
+
+        next = CraftingTablePatch.runBatchSlice(tasks, next, 15_000_000L, () -> clock[0]);
+        assertEquals(6, next);
+        assertEquals(List.of(0, 1, 2, 3, 4, 5), executed);
+
+        next = CraftingTablePatch.runBatchSlice(tasks, next, 100_000_000L, () -> clock[0]);
+        assertEquals(10, next);
+        assertEquals(10, executed.size());
+    }
+
+    @Test
+    void runBatchSliceAlwaysAdvancesAtLeastOneRecipeEvenWhenOverBudget() {
+        long[] clock = {0L};
+        List<Integer> executed = new ArrayList<>();
+        List<Runnable> tasks = List.of(
+                () -> {
+                    executed.add(0);
+                    clock[0] += 50_000_000L; // exceeds 15ms budget on first recipe
+                },
+                () -> executed.add(1)
+        );
+
+        int next = CraftingTablePatch.runBatchSlice(tasks, 0, 15_000_000L, () -> clock[0]);
+        assertEquals(1, next);
+        assertEquals(List.of(0), executed);
+    }
+
+    @Test
+    void runBatchSliceNoOpWhenAlreadyAtEnd() {
+        List<Runnable> tasks = List.of(() -> {
+            throw new AssertionError("Should not execute");
+        });
+        assertEquals(1, CraftingTablePatch.runBatchSlice(tasks, 1, 15_000_000L, () -> 0L));
+    }
 }
